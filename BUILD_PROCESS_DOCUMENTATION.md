@@ -1,182 +1,188 @@
 # ACI Containers build and release process
 
-This guide describes the proposed GitHub Actions process for the default
-branches. Review the changes and qualify production authorization and
-destinations before activation. MMR has its own release inputs and will be
-reviewed separately.
+This guide describes the proposed GitHub Actions release process for
+`main`/`master` and `mmr-6.1.1`. The implementation PRs were open when
+checked on December 8, 2026. Hosted test runs used isolated destinations.
+Production activation requires a separate cutover.
 
-## Repository responsibilities and review order
+## Review and merge order
 
-| Order | Repository | Base | Responsibility |
-| --- | --- | --- | --- |
-| 1 | [CICD](https://github.com/noironetworks/cicd) | `main` | Build helpers, release policy, evidence writer and this guide |
-| 2 | [OpFlex](https://github.com/noironetworks/opflex) | `master` | Build-base digest, intermediate build image and runtime image |
-| 3 | [ACI Containers](https://github.com/noironetworks/aci-containers) | `master` | Eight runtime images using the verified OpFlex build base to produce the iptables input |
-| 4 | [ACC Provision](https://github.com/noironetworks/acc-provision) | `master` | ACC package with embedded `acikubectl`, image selection and release status |
+Review the default-branch stack first. Apply any shared review fixes to the MMR
+stack, preserving each release line's versions, source branch and helper pin.
 
-Inspect the shared contracts first, then the build-base producer, its ACI
-consumer and finally the package's image and publication inputs. ACI and
-OpFlex runtime builds can run in parallel once their approved base is
-available. Each product workflow pins a full CICD commit SHA.
+| Order | Repository | Default branch PR | MMR PR |
+|---|---|---|---|
+| 1 | CICD | [#97](https://github.com/noironetworks/cicd/pull/97) | [#98](https://github.com/noironetworks/cicd/pull/98) |
+| 2 | OpFlex | [#706](https://github.com/noironetworks/opflex/pull/706) | [#707](https://github.com/noironetworks/opflex/pull/707) |
+| 3 | ACI Containers | [#1817](https://github.com/noironetworks/aci-containers/pull/1817) | [#1818](https://github.com/noironetworks/aci-containers/pull/1818) |
+| 4 | ACC Provision | [#1474](https://github.com/noironetworks/acc-provision/pull/1474) | [#1475](https://github.com/noironetworks/acc-provision/pull/1475) |
 
-Jenkins creates the Git tags. GitHub Actions validates them and runs the
-builds. The shared scripts live under `travis/`. The default-branch product
-workflows retire Travis release execution. The `aci-containers-operator`
-image is produced by ACI Containers. The separate ACC Provision Operator
-repository is retired.
+All callers in a stack must pin the same reviewed CICD commit. Before
+cutover, verify each caller pin against the approved helper revision for its
+release line.
+Use a merge that preserves the pinned commit and check that it is reachable
+from the target branch before merging its callers. If the helper changes,
+update all caller pins and rerun the checks on those new heads.
 
-[Production release status](https://github.com/noironetworks/cicd-status)
-holds release records and reports. Coordinate its renderer and scheduled CVE
-refresher separately from these four PRs. The workflow fallback for
-`SKIP_CICD_STATUS` is `true`. OpFlex and ACI currently set it to `false` at
-repository scope. Keep Jenkins tag creation paused through the cutover.
-Verify the status consumers and permissions before enabling release triggers.
+## Release inputs and ownership
 
-## Release inputs
+Jenkins creates the annotated release tags. GitHub Actions validates the
+selected source and tags, runs tests, builds and publishes. The shared scripts
+live under `travis/` for historical compatibility. The migration retires the
+product Travis publication paths. Keep Travis release jobs disabled and verify
+that the Jenkins tagger remains the intended tag producer.
 
-| Input | Source |
-| --- | --- |
-| Release line and version | Jenkins tagger, product `SOURCE_BRANCH`, and `RELEASE_TAG` in CICD `travis/globals.sh` |
-| Shared helper | Exact `CICD_COMMIT` in each workflow |
-| Upstream image ID | Coordinated `UPSTREAM_ID` in all three product repositories |
-| ACI iptables build input | Approved OpFlex base manifest digest (`MASTER_OPFLEX_BASE_DIGEST` for master) |
-| Python version and image references | ACC `provision/setup.py` and `provision/acc_provision/versions.yaml` |
-| Production ACC inputs | ACC `ci/release-inputs.json`, release policy and approved signing key |
+| Input | Update or verify |
+|---|---|
+| Release version | CICD `travis/globals.sh` and the Jenkins tagger's matching release settings |
+| Source branch | Product workflow `SOURCE_BRANCH`; the candidates default to their own release line |
+| Shared helper | Exact `CICD_COMMIT` in each caller on that line |
+| Image suffix | Coordinate `UPSTREAM_ID` across image workflows and ACC image references |
+| OpFlex build base | Verify the digest and effective settings for the selected line; default callers use `MASTER_OPFLEX_BASE_DIGEST`, and MMR ACI uses `MMR611_OPFLEX_BASE_DIGEST` |
+| ACC package and image versions | `provision/setup.py` and `provision/acc_provision/versions.yaml` |
+| Signed production inputs | Commit the reviewed ACC release-input lock before tagging; retain the existing authorized signing policy |
 
-Use the same upstream ID for a release's full image cohort. The current
-product repository value is `81c2369`. Preserve the selected release
-line's inputs when changing versions. ACC's production input lock records the
-selected image producer commits, helper revision, manifest digests and
-dependencies. It can record a distinct approved source for the embedded CLI
-when a package-only update needs it. The full Git commit and image digest are
-recorded independently of the image tag.
+Product PRs run unit and policy checks. Release jobs run in tag context and
+validate the tag and source. Before a production ACC upload, the workflow checks
+the authorized signature, the locked package, CLI and image inputs, the selected
+source's tests, and the observed consumer image digests. Review approvals and the
+existing production signing authority are separate controls.
 
-Use `python3 travis/create_release_lock.py --help` to build a reviewable lock
-from retained image bundles. Review and commit it in ACC before creating the
-production package tag. Production authorization checks the tag signature,
-the locked inputs, the canonical tag object, and the required checks on the
-selected commits. For a package-only CLI change, both the image producer
-commit and the separate CLI commit must pass their required checks. GitHub
-actor names are recorded for provenance.
+## Image build and publication
 
-## Tags and destinations
+| Trigger | Default branch | MMR candidate |
+|---|---|---|
+| `R-opflex-build-base` on OpFlex | Build and publish only the build base | Build and publish only the build base |
+| Numeric `R` on OpFlex | Build runtime and the intermediate build image using an approved existing base digest | Build the base, then use the digest produced by that run for the intermediate and runtime images |
+| Numeric `R` on ACI | Build eight ACI images using the approved base digest | Same, with the MMR digest setting |
 
-In the following table, `R` is a four-part release version, `U` is
-`UPSTREAM_ID`, and `N` is a positive sequence number.
+The runtime cohort is OpFlex plus ACI controller, host, host-ovscni, operator,
+webhook, certmanager, cnideploy and Open vSwitch. The retired ACC Provision
+operator is separate from the supported ACI Containers operator.
+`opflex-build-base` is a build dependency and `opflex-build` is intermediate.
 
-| Intent | Git tag | Result |
-| --- | --- | --- |
-| OpFlex base only | `R-opflex-build-base` | Publish the base and retain its manifest digest |
-| OpFlex runtime and ACI images | `R` in the image repositories | Build against the approved base digest and publish image evidence |
-| ACC rolling preview | `R` in ACC, with the TestPyPI release instruction | Publish `R.dev<run_number>` to TestPyPI using `R.U.z` images |
-| ACC RC | `RrcN` | Publish `RrcN` to PyPI using approved `R.U.rcN` aliases. Status stream is `R.rcN` |
-| ACC stable | `R` in ACC, with the PyPI release instruction | Publish `R` to PyPI using approved `R.U` aliases |
-| ACC package-only update | `R.postN` | Publish a new PyPI version while preserving the selected stable image cohort. Status stream is `R` |
+For a release `R` and image suffix `U`, the builds publish dated and `.z`
+tags. The upstream noirolabs registry also gets the plain `R.U` tag.
+Dated tags publish first and the upstream noirolabs `.z` is updated last,
+after digest checks. A failed push can leave earlier destinations populated.
+Use the receipts to see which writes completed before deciding whether to retry.
+The intermediate `opflex-build` stays in noirolabs.
 
-The existing signed-production release procedure remains the authority for
-RC, stable and post packages. Isolated rehearsals keep the version and image
-semantics of each stream while directing every package to TestPyPI.
+For the default branch, run the standalone OpFlex base build, verify its
+publication receipt and read the manifest digest back from the registry.
+Record the approved digest and configure `MASTER_OPFLEX_BASE_DIGEST` for
+both OpFlex and ACI before tagging their runtime builds. For MMR, the numeric
+OpFlex run passes its own verified base digest to runtime. Configure
+`MMR611_OPFLEX_BASE_DIGEST` in ACI with the approved MMR digest. Use the
+full `sha256:…` value from the receipt and registry readback.
 
-The image workflows publish `R.U.MMDDYY.<run_number>` and `R.U.z` to the
-configured Quay and Docker Hub destinations. The date comes from the
-annotated Git tag in UTC, so a retry keeps the same dated tag. The build also
-publishes `R.U` in noirolabs, which hosts the OpFlex build base and
-intermediate image.
-Publishing plain or RC aliases to consumer registries requires the approved
-promotion procedure. The ACC evidence and refresh helpers read the existing
-consumer aliases and verify their digests. Confirm the owner and procedure
-for that promotion before activation.
+The RC alias `R.U.rcN` and stable consumer alias `R.U` must already resolve to
+the approved digests on the consumer registries before ACC publication.
+Consumer promotion is a separate owner-operated step.
 
-The publisher checks that the annotated source tag and Actions run are
-current before registry writes. It verifies each exact registry manifest
-and its image ID. It publishes the dated tags first and moves the downstream
-noirolabs `.z` alias last. A failed publish can leave verified destinations
-from the beginning of the sequence. A retry may reuse an existing dated
-single-image manifest after verifying its image identity. A different image
-requires a fresh run. Pin the intended inputs by digest.
+On MMR, both OpFlex base triggers share the same per-release ownership check.
+A superseded run cannot regain alias ownership by retrying. GitHub retries
+created before the fix still execute their original workflow.
 
-## Validation, publication and status
+## ACC packages and recovery
 
-- Product PR workflows run unit tests and policy fixtures. Check that the
-  intended source commit satisfies the required checks before starting a
-  release.
-- ACI and OpFlex bind the actual build input to the approved OpFlex base
-  manifest digest. Their receipts preserve source, helper and image identity.
-- Scanner tools use pinned versions. Under advisory policy, the evidence
-  distinguishes an unavailable scan from a successful scan with zero findings.
-  Verify the renderer and scheduled refresher understand those states before
-  enabling advisory producers.
-- Producers use `CI_EVIDENCE_MODE=prepared-v1` and retain per-image digests,
-  reports and logs. The separate status job downloads the original producer
-  attempt's bundle and has the status-write credential. Retry that job for
-  status failures after the image build succeeded. The writer rechecks the
-  tag and run before each status push and uses bounded conflict retries.
-- ACC builds one immutable archive and records its SHA-256 in the retained
-  manifest. The uploader issues a verified receipt after reading the matching
-  filename and hash from the selected index. Publish package status only from
-  that receipt. The signed input lock binds both registries' digests to the
-  image cohort recorded in production package status. TestPyPI and PyPI
-  credentials stay in ACC's publishing jobs.
+| Stream or operation | Package version and destination | Image behavior |
+|---|---|---|
+| Rolling `.z` preview | `R.dev<run_number>` on TestPyPI | Use `.z` aliases |
+| RC, tag `RrcN` | `RrcN` on production PyPI | Use existing RC consumer aliases |
+| Stable, tag `R` | `R` on production PyPI | Use existing stable consumer aliases |
+| Package-only update, tag `R.postN` | A new `R.postN` version on production PyPI | Reuse the approved runtime cohort |
+| Image-only status refresh | Keep the selected published package | Read existing RC or stable aliases and update status |
 
-The tag-triggered ACC workflow attempts the requested package publication.
-For RC or stable, a verified redundant upload or a confirmed package filename
-or hash conflict can lead to an image-status refresh when status already
-records the same version and package index. The refresh rechecks release
-authority and compares the existing aliases with the signed image digests.
-The status writer preserves the
-selected package, its provenance and release state. A package-only post
-always requires a verified receipt. It preserves the stable image files and
-can record the package after an advisory scan refresh when the image
-selection and build evidence agree. A lower post version cannot replace a
-higher one. The upload outcome remains visible. The shared
-`prepare-image-refresh` operation is also exercised in isolation. A manual
-`workflow_dispatch` entrypoint for that operation in the normal production
-caller remains follow-up work.
+The hosted rehearsal routes all three package streams to TestPyPI and keeps
+their respective version formats and image selections. The proposed ACC
+workflows use tag-driven package publication. The RC/stable status route can
+retain an existing package when the verified inputs support an image-only
+refresh.
 
-For production image status repair, retry the status job on the current
-producer run. It uses the original evidence and rechecks freshness before
-writing. For ACC, retry only the failed upload or status job so it can reuse
-the original archive and receipt. Save these artifacts before their retention
-window closes.
+Package build, upload and status publication handle separate responsibilities.
+An upload must reconcile the exact filename and hash with the package index.
+A status-only retry uses the retained archive evidence and verified receipt
+from the original producer attempt. Existing versions are immutable. Use a
+new version for different package bytes. Use a separate image-status refresh
+when the package stays the same. A failed package upload cannot be represented
+as a new package in status.
 
-## Isolated rehearsal and recovery
+## Status, scans and evidence
 
-The December 1, 2026 rehearsal used `0.0.20261201.2`, upstream ID `81c2369`, scoped
-fork workflows and isolated destinations. It verified 42 Quay aliases with
-matching manifest digests and exact six-hour expiry, nine image digests per
-stream, TestPyPI package bytes, and all 183 linked reports on the test status
-site. The hosted jobs used the test-specific CICD helper `508cdc5`; the
-production candidate excludes the test-fork workflow and destination wiring.
+Image preparation records producer identities, the consumed base digest,
+publication receipts and per-image reports. It runs without the status-write
+credential. The publisher validates retained evidence and merges only the
+scoped status update with bounded fresh-clone retries. A retry of the full image
+job rebuilds and republishes. A status-only retry uses retained evidence.
 
-| Stage | Evidence |
-| --- | --- |
-| OpFlex base | [Build and digest receipt](https://github.com/anmol372/opflex/actions/runs/46756468595) |
-| OpFlex runtime | [Build and image receipts](https://github.com/anmol372/opflex/actions/runs/46763556255) |
-| ACI runtime | [Build and image receipts](https://github.com/anmol372/aci-containers/actions/runs/46763563202) |
-| ACC preview | [Verified retry](https://github.com/anmol372/acc-provision/actions/runs/46768369756/attempts/2) and [preview status](https://noironetworks.github.io/test-cicd-status/release.html?release=0.0.20261201.2.z) |
-| ACC RC | [Verified retry](https://github.com/anmol372/acc-provision/actions/runs/46756351936/attempts/3) and [RC status](https://noironetworks.github.io/test-cicd-status/release.html?release=0.0.20261201.2.rc1) |
-| ACC stable | [Verified retry](https://github.com/anmol372/acc-provision/actions/runs/46756358701/attempts/3) and [stable status](https://noironetworks.github.io/test-cicd-status/release.html?release=0.0.20261201.2) |
-| Status and Pages | [Isolated evidence tree](https://github.com/noironetworks/test-cicd-status/commit/effcc512c8d9d4662daeafc1eeddf41dd3e99760) and [Pages deployment](https://github.com/noironetworks/test-cicd-status/actions/runs/46771263082) |
-| Stale image retry | [Newer personal Quay publication](https://github.com/anmol372/opflex/actions/runs/46810337178/attempts/1) and [older attempt rejected before registry login](https://github.com/anmol372/opflex/actions/runs/46810263006/attempts/2) |
-| ACC package-only retry | [Receipt withheld after TestPyPI upload](https://github.com/anmol372/acc-provision/actions/runs/46810263375/attempts/1), [failed-job recovery](https://github.com/anmol372/acc-provision/actions/runs/46810263375/attempts/2) and [package-only status commit](https://github.com/noironetworks/test-cicd-status/commit/a37ea80d245abc693268b64ee1c85e7069cf2483) |
-| ACC retry after an advisory scan refresh | [Failed-job recovery on `.post2`](https://github.com/anmol372/acc-provision/actions/runs/46811219393/attempts/2) and [scan-preserving status commit](https://github.com/noironetworks/test-cicd-status/commit/46b959e1ff91d62761a5817818b63c9284b91e9c) |
+Default-branch image workflows use `SKIP_CICD_STATUS` and default to skipping
+status. MMR image candidates enable status by default. ACC has a separate status
+job and does not inherit the image skip setting. Its normal status target is
+production even for a TestPyPI package, so rehearsal adapters explicitly set
+both the test repository and branch.
 
-TestPyPI accepted the uploads before the corresponding release metadata was
-visible. The initial jobs did not publish package status while verification
-was pending. After confirming the original archive's filename and SHA-256 in
-the index, retry only the failed publication job with its retained archive.
-The retries found the identical published bytes and wrote the status without
-a second upload. A different filename or digest is a failed verification.
-If the index has no matching artifact, keep the package status unpublished.
-In the package-only rehearsal, the retry used the original archive without
-an upload credential. The status commit preserved all nine image records
-and their reports. The image retry rehearsal used the same Git tag and
-source commit for two runs. The rejected older attempt left the newer
-personal Quay alias and its expiry intact.
+Scans are advisory in the consolidated image candidates. Keep scan failure or
+absence explicit and preserve prior successful observations with their own
+provenance. Verify the portal and scheduled CVE refresher before enabling these
+writers. Runtime build failures, registry digest mismatches and failed status
+writes still surface as workflow failures.
 
-A test Quay alias may expire before the reports go out of retention. Use
-the recorded manifest digests and receipts for review. This rehearsal covers
-test registry and package publication, exact-byte recovery and test status
-writes. Production signing and credential bindings, Quay and Docker Hub
-promotion, production status access and Jenkins settings still need separate
-qualification. Verify them before any production activation or MMR port.
+## Hosted rehearsal evidence
+
+The December 3, 2026 MMR rehearsal used release `0.0.20261203.31` and image
+suffix `81c2369`. Fork workflows built the reviewed MMR source with test-only
+adapters. All 42 personal Quay tags had six-hour expiry and matched the
+observed registry digests. Both OpFlex runtime and ACI used the verified base
+digest. Release pages persist after the disposable tags expire.
+[OpFlex base](https://github.com/anmol372/opflex/actions/runs/47244810952) ·
+[OpFlex runtime](https://github.com/anmol372/opflex/actions/runs/47248990248) ·
+[ACI images](https://github.com/anmol372/aci-containers/actions/runs/47248897558)
+
+| Stream | Verified TestPyPI archive | Live test status |
+|---|---|---|
+| `.z` | [0.0.20261203.31.dev18](https://test.pypi.org/project/acc-provision/0.0.20261203.31.dev18/) | [.z](https://noironetworks.github.io/test-cicd-status/release.html?release=0.0.20261203.31.z) |
+| RC1 | [0.0.20261203.31rc1](https://test.pypi.org/project/acc-provision/0.0.20261203.31rc1/) | [RC1](https://noironetworks.github.io/test-cicd-status/release.html?release=0.0.20261203.31.rc1) |
+| Stable | [0.0.20261203.31](https://test.pypi.org/project/acc-provision/0.0.20261203.31/) | [Stable](https://noironetworks.github.io/test-cicd-status/release.html?release=0.0.20261203.31) |
+
+All three package downloads matched their retained receipts. The live pages
+showed nine matching image digests each. Full reports were retained on the
+dedicated test branch. The Pages copy used lossless compression for large
+reports to fit the site limit and preserved all existing test records.
+[Full test status](https://github.com/noironetworks/test-cicd-status/commit/376d0b20b08c23cb65060b1f734c48a25bb32ce6) ·
+[Test Pages commit](https://github.com/noironetworks/test-cicd-status/commit/4f3057eaca5fc04e1dc17ee0233e4812c0b2e0ca)
+
+The missing-image RC test stopped before either TestPyPI upload or status
+publication. The ACC draft records the hosted publisher runs and negative test.
+[ACC rehearsal evidence](https://github.com/noironetworks/acc-provision/pull/1475) Both
+[OpFlex stale retry orders](https://github.com/noironetworks/opflex/pull/707)
+preserved the newer base aliases. The default-branch rehearsal separately
+exercised retained-byte recovery. MMR-specific hosted denied-status-write,
+status-only repair and `.postN` recovery remain outstanding.
+Production signing and promotion require separate qualification.
+
+## Cutover checklist
+
+1. Agree on a release window with the Jenkins and repository owners. Pause
+   production tag creation during the staged rollout and identify old OpFlex
+   runs that could still publish if retried.
+2. Finish review and verify required checks on exact heads. Record any remaining
+   static-analysis disposition. Preserve the pinned CICD commit when merging,
+   then merge the callers in dependency order for the selected line.
+3. Confirm the tagger and effective source, release, helper, suffix and base
+   digest settings. Verify the publication destinations, credential scopes and
+   retired Travis configuration. Keep existing release tags and packages intact.
+4. Qualify the production status portal and CVE refresher, the allowed report
+   set, status repair, alert delivery, and retained evidence access. Confirm
+   signed image-refresh authorization at the publication boundary. Enable
+   status with compatible readers and confirm how advisory scanner failures
+   appear in the portal. [Portal changes](https://github.com/noironetworks/cicd-status/pull/20)
+5. Prepare the approved image cohort and verify RC/stable consumer promotion
+   by digest. Verify all nine image records in the selected release's `.z`
+   stream before starting RC or stable ACC publication. Confirm the production signing procedure, release lock and
+   same-commit checks. Verify the package, image and status paths independently
+   before the first authorized production release.
+6. For the first release, compare the published manifest digests, package
+   receipt and production status against the approved inputs. If a stage fails,
+   stop downstream promotion and retain receipts and reports for recovery.
+   Archive required evidence before workflow artifact expiry.

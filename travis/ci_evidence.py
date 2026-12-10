@@ -754,14 +754,14 @@ def select_existing_images(args, builder, checkout, release):
                 raise EvidenceError("existing aliases do not match retained image evidence")
             old_prefix = f"release_artifacts/{args.release_tag}/z/{name}/"
             new_prefix = f"release_artifacts/{args.release_tag}/{directory}/{name}/"
-            # Preserve every historical byte, including Quay JSON,
-            # provenance SHA files and CR/non-UTF-8 Travis logs.
+            # Preserve supported historical reports byte-for-byte.
             artifact_root = origin / "docs" / old_prefix
             for source in sorted(artifact_root.rglob("*")):
                 if source.is_symlink():
                     raise EvidenceError("symlink release artifact is prohibited")
-                if source.is_file():
-                    builder.add(source, "docs/" + new_prefix + source.relative_to(artifact_root).as_posix())
+                relative = source.relative_to(artifact_root).as_posix()
+                if source.is_file() and allowed_image_report(args.release_tag, relative, historical=True):
+                    builder.add(source, "docs/" + new_prefix + relative)
             record = {k: v for k, v in image.items() if not k.startswith("_")}
             # Refresh observations belong to the independently scheduled
             # target stream; promotion carries build evidence only.
@@ -1034,6 +1034,14 @@ def validate_bundle(root):
     return manifest, files
 
 
+def allowed_image_report(release, relative, *, historical=False):
+    current = {f"{release}-{kind}.txt" for kind in REPORTS}
+    if historical:
+        current.update(f"{release}-{kind}.txt" for kind in ("base-image-sha", "cve-base-original", "quay-cve"))
+    return (relative in current | {f"{release}-publication.json"}
+            or re.fullmatch(r"scans/[1-9][0-9]*-[1-9][0-9]*/cve(?:-base)?\.txt", relative) is not None)
+
+
 def validate_expected_scope(args, manifest, files):
     expected = {"release_tag": args.expected_release_tag, "kind": args.expected_kind,
                 "stream": args.expected_stream, "source.repository": args.expected_source_repository,
@@ -1063,9 +1071,24 @@ def validate_expected_scope(args, manifest, files):
     elif args.authorization:
         raise EvidenceError("publish authorization is only used for signed image refresh")
     owners = names | ({"acc-provision"} if manifest["kind"] == "package" else set())
+    failed = {record["name"] for record in manifest.get("failed_records", [])}
+    failure_prefix = f"failures/{manifest['run']['id']}-{manifest['run']['attempt']}/"
     for path in files:
-        if PurePosixPath(path).parts[4] not in owners:
+        parts = PurePosixPath(path).parts
+        if len(parts) < 6 or parts[4] not in owners:
             raise EvidenceError("bundle writes another component's artifact directory")
+        release = manifest["release_tag"]
+        report = "/".join(parts[5:])
+        if parts[4] == "acc-provision" and manifest["kind"] == "package":
+            version = manifest["package_artifact"]["version"] if manifest.get("package_only") else release
+            allowed = report == f"{version}-buildlog.txt"
+        elif parts[4] in failed and report.startswith(failure_prefix):
+            name = report.removeprefix(failure_prefix)
+            allowed = "/" not in name and allowed_image_report(release, name)
+        else:
+            allowed = allowed_image_report(release, report, historical=manifest["directory"] != "z")
+        if not allowed:
+            raise EvidenceError("unexpected Pages report path")
 
 
 def replay_guard(checkout, manifest):

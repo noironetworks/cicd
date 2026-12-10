@@ -79,7 +79,6 @@ tar -tzf dist-static/iptables-libs.tar.gz >/dev/null
 [[ -s dist-static/iptables-wrapper-installer.sh ]]
 
 if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
-  docker container prune --force >/dev/null
   docker image rm "${IPTABLES_BASE_REF}" >/dev/null || true
 fi
 
@@ -88,7 +87,6 @@ make -C . all-static
 docker/travis/build-openvswitch-travis.sh "${IMAGE_BUILD_REGISTRY}" "${IMAGE_TAG}"
 if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
   docker image rm "${IMAGE_BUILD_REGISTRY}/openvswitch-base:${IMAGE_TAG}" >/dev/null || true
-  docker builder prune --force >/dev/null
 fi
 docker images
 docker build -t "${IMAGE_BUILD_REGISTRY}/cnideploy:${IMAGE_TAG}" --file=docker/travis/Dockerfile-cnideploy .
